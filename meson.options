@@ -932,3 +932,10 @@ option(
   value : true,
   description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
 )
+
+
+option('kodielec-fbdev',
+  type : 'boolean',
+  value : false,
+  description : 'Experimental KodiELEC FBDEV Vulkan WSI'
+)

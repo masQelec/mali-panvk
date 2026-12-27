@@ -242,6 +242,10 @@ vk_common_GetFenceStatus(VkDevice _device,
                                   0 /* wait_value */,
                                   VK_SYNC_WAIT_COMPLETE,
                                   0 /* abs_timeout_ns */);
+   VkResult status = vk_device_check_status(device);
+   if (status != VK_SUCCESS)
+      return status;
+
    if (result == VK_TIMEOUT)
       return VK_NOT_READY;
    else

@@ -259,7 +259,11 @@ wsi_device_init(struct wsi_device *wsi,
 #endif
 
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#ifdef KODIELEC_FBDEV_WSI
+   result = wsi_fbdev_init_wsi(wsi, alloc);
+#else
    result = wsi_display_init_wsi(wsi, alloc, display_fd);
+#endif
    if (result != VK_SUCCESS)
       goto fail;
 #endif
@@ -345,7 +349,11 @@ wsi_device_finish(struct wsi_device *wsi,
    wsi_headless_finish_wsi(wsi, alloc);
 #endif
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#ifdef KODIELEC_FBDEV_WSI
+   wsi_fbdev_finish_wsi(wsi, alloc);
+#else
    wsi_display_finish_wsi(wsi, alloc);
+#endif
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    wsi_wl_finish_wsi(wsi, alloc);
@@ -393,7 +401,9 @@ wsi_device_setup_syncobj_fd(struct wsi_device *wsi_device,
                             int fd)
 {
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#ifndef KODIELEC_FBDEV_WSI
    wsi_display_setup_syncobj_fd(wsi_device, fd);
+#endif
 #endif
 }
 
@@ -403,6 +413,8 @@ get_blit_type(const struct wsi_device *wsi,
               VkDevice device)
 {
    switch (params->image_type) {
+   case WSI_IMAGE_TYPE_FBDEV:
+      return WSI_SWAPCHAIN_NO_BLIT;
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
          container_of(params, const struct wsi_cpu_image_params, base);
@@ -444,6 +456,115 @@ get_blit_type(const struct wsi_device *wsi,
    }
 }
 
+
+static VkResult
+wsi_fbdev_create_mem(const struct wsi_swapchain *chain,
+                     const struct wsi_image_info *info,
+                     struct wsi_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+   VkMemoryRequirements reqs;
+
+   wsi->GetImageMemoryRequirements(
+      chain->device, image->image, &reqs);
+
+   const VkExportMemoryAllocateInfo export_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .handleTypes =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+
+   const VkMemoryDedicatedAllocateInfo dedicated_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = &export_info,
+      .image = image->image,
+   };
+
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &dedicated_info,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex =
+         wsi_select_device_memory_type(
+            wsi, reqs.memoryTypeBits),
+   };
+
+   return wsi->AllocateMemory(
+      chain->device, &alloc_info,
+      &chain->alloc, &image->memory);
+}
+
+static VkResult
+wsi_fbdev_finish_create(const struct wsi_swapchain *chain,
+                        const struct wsi_image_info *info,
+                        struct wsi_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+
+   if (!wsi->GetMemoryFdKHR)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   const VkImageSubresource subresource = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .mipLevel = 0,
+      .arrayLayer = 0,
+   };
+
+   VkSubresourceLayout layout;
+
+   wsi->GetImageSubresourceLayout(
+      chain->device, image->image,
+      &subresource, &layout);
+
+   if (!layout.rowPitch ||
+       !layout.size ||
+       layout.rowPitch > INT32_MAX ||
+       layout.offset > INT32_MAX ||
+       layout.size > UINT32_MAX)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   image->num_planes = 1;
+   image->sizes[0] = layout.size;
+   image->offsets[0] = layout.offset;
+   image->row_pitches[0] = layout.rowPitch;
+   image->drm_modifier = 0;
+
+   const VkMemoryGetFdInfoKHR fd_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+      .memory = image->memory,
+      .handleType =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+
+   return wsi->GetMemoryFdKHR(
+      chain->device, &fd_info, &image->dma_buf_fd);
+}
+
+static VkResult
+wsi_fbdev_configure_image(
+   const struct wsi_swapchain *chain,
+   const VkSwapchainCreateInfoKHR *create_info,
+   struct wsi_image_info *info)
+{
+   VkResult result = wsi_configure_image(
+      chain, create_info,
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      info);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   info->image_type = WSI_IMAGE_TYPE_FBDEV;
+   info->create.tiling = VK_IMAGE_TILING_LINEAR;
+   info->explicit_sync = false;
+   info->create_mem = wsi_fbdev_create_mem;
+   info->finish_create = wsi_fbdev_finish_create;
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 configure_image(const struct wsi_swapchain *chain,
                 const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -454,6 +575,8 @@ configure_image(const struct wsi_swapchain *chain,
    info->color_space = pCreateInfo->imageColorSpace;
 
    switch (params->image_type) {
+   case WSI_IMAGE_TYPE_FBDEV:
+      return wsi_fbdev_configure_image(chain, pCreateInfo, info);
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
          container_of(params, const struct wsi_cpu_image_params, base);
@@ -575,9 +698,12 @@ wsi_swapchain_init(const struct wsi_device *wsi,
       goto fail;
 
 #ifdef HAVE_LIBDRM
-   result = wsi_drm_init_swapchain_implicit_sync(chain);
-   if (result != VK_SUCCESS)
-      goto fail;
+   /* VK14_FBDEV_SYNC: presentation is host-synchronized. */
+   if (chain->image_info.image_type != WSI_IMAGE_TYPE_FBDEV) {
+      result = wsi_drm_init_swapchain_implicit_sync(chain);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
 #endif
 
    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
@@ -2324,15 +2450,17 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
    vk_semaphore_reset_temporary(device, semaphore);
 
 #ifdef HAVE_LIBDRM
-   VkResult result = chain->image_info.explicit_sync ?
-      wsi_create_sync_for_image_syncobj(chain, image,
-                                        VK_SYNC_FEATURE_GPU_WAIT,
-                                        &semaphore->temporary) :
-      wsi_create_sync_for_dma_buf_wait(chain, image,
-                                       VK_SYNC_FEATURE_GPU_WAIT,
-                                       &semaphore->temporary);
-   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
-      return result;
+   if (chain->image_info.image_type != WSI_IMAGE_TYPE_FBDEV) {
+      VkResult result = chain->image_info.explicit_sync ?
+         wsi_create_sync_for_image_syncobj(chain, image,
+                                           VK_SYNC_FEATURE_GPU_WAIT,
+                                           &semaphore->temporary) :
+         wsi_create_sync_for_dma_buf_wait(chain, image,
+                                          VK_SYNC_FEATURE_GPU_WAIT,
+                                          &semaphore->temporary);
+      if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+         return result;
+   }
 #endif
 
    return vk_sync_create(device, &vk_sync_dummy_type,
@@ -2354,15 +2482,17 @@ wsi_signal_fence_for_image(struct vk_device *device,
    vk_fence_reset_temporary(device, fence);
 
 #ifdef HAVE_LIBDRM
-   VkResult result = chain->image_info.explicit_sync ?
-      wsi_create_sync_for_image_syncobj(chain, image,
-                                        VK_SYNC_FEATURE_CPU_WAIT,
-                                        &fence->temporary) :
-      wsi_create_sync_for_dma_buf_wait(chain, image,
-                                       VK_SYNC_FEATURE_CPU_WAIT,
-                                       &fence->temporary);
-   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
-      return result;
+   if (chain->image_info.image_type != WSI_IMAGE_TYPE_FBDEV) {
+      VkResult result = chain->image_info.explicit_sync ?
+         wsi_create_sync_for_image_syncobj(chain, image,
+                                           VK_SYNC_FEATURE_CPU_WAIT,
+                                           &fence->temporary) :
+         wsi_create_sync_for_dma_buf_wait(chain, image,
+                                          VK_SYNC_FEATURE_CPU_WAIT,
+                                          &fence->temporary);
+      if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+         return result;
+   }
 #endif
 
    return vk_sync_create(device, &vk_sync_dummy_type,
@@ -2983,7 +3113,27 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (swapchain->sw) {
+      if (swapchain->image_info.image_type ==
+          WSI_IMAGE_TYPE_FBDEV) {
+
+         if (wsi->set_memory_ownership) {
+            fprintf(stderr,
+               "VK27_UNSUPPORTED_MEMORY_OWNERSHIP\n");
+            results[i] = VK_ERROR_SURFACE_LOST_KHR;
+            continue;
+         }
+
+         results[i] = wsi->WaitForFences(
+            vk_device_to_handle(dev),
+            1, &swapchain->fences[image_index],
+            true, UINT64_MAX);
+
+         if (results[i] != VK_SUCCESS)
+            continue;
+         results[i] = vk_device_check_status(dev);
+         if (results[i] != VK_SUCCESS)
+            continue;
+      } else if (swapchain->sw) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }

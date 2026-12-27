@@ -128,14 +128,28 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_spirv_1_4 = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef PANVK_USE_WSI_PLATFORM
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_incremental_present = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_present_id = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_present_id2 = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_present_wait = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_present_wait2 = true,
+#endif
       .KHR_swapchain = true,
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_swapchain_mutable_format = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
       .KHR_swapchain_maintenance1 = true,
+#endif
 #endif
       .KHR_synchronization2 = true,
       .KHR_timeline_semaphore = true,
@@ -800,16 +814,24 @@ panvk_per_arch(get_physical_device_features)(
 
 #ifdef PANVK_USE_WSI_PLATFORM
       /* VK_KHR_present_id */
+#ifndef KODIELEC_FBDEV_WSI
       .presentId = true,
+#endif
 
       /* VK_KHR_present_id2 */
+#ifndef KODIELEC_FBDEV_WSI
       .presentId2 = true,
+#endif
 
       /* VK_KHR_present_wait */
+#ifndef KODIELEC_FBDEV_WSI
       .presentWait = true,
+#endif
 
       /* VK_KHR_present_wait2 */
+#ifndef KODIELEC_FBDEV_WSI
       .presentWait2 = true,
+#endif
 #endif
 
       /* VK_EXT_device_address_binding_report */
@@ -829,7 +851,9 @@ panvk_per_arch(get_physical_device_features)(
 
 #ifdef PANVK_USE_WSI_PLATFORM
       /* KHR_swapchain_maintenance1 */
+#ifndef KODIELEC_FBDEV_WSI
       .swapchainMaintenance1 = true,
+#endif
 #endif
 
       /* VK_EXT_multisampled_render_to_single_sampled */

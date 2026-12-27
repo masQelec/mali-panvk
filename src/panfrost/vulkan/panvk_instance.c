@@ -100,20 +100,36 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
    .KHR_external_fence_capabilities = true,
    .KHR_get_physical_device_properties2 = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#ifndef KODIELEC_FBDEV_WSI
    .KHR_get_display_properties2 = true,
 #endif
+#endif
 #ifdef PANVK_USE_WSI_PLATFORM
+#ifndef KODIELEC_FBDEV_WSI
    .KHR_get_surface_capabilities2 = true,
+#endif
    .KHR_surface = true,
+#ifndef KODIELEC_FBDEV_WSI
    .KHR_surface_maintenance1 = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
    .EXT_surface_maintenance1 = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
    .EXT_swapchain_colorspace = true,
+#endif
 #endif
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
    .KHR_display = true,
+#ifndef KODIELEC_FBDEV_WSI
    .EXT_acquire_drm_display = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
    .EXT_direct_mode_display = true,
+#endif
+#ifndef KODIELEC_FBDEV_WSI
    .EXT_display_surface_counter = true,
+#endif
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface = true,

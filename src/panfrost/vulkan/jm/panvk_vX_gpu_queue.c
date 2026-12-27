@@ -108,6 +108,23 @@ struct panvk_kbase_done {
  * A job fault is logged, not turned into a lost device: kbase keeps the context usable, and
  * the known faulting cases (CTS clipping with adjacency, ...) would otherwise end the process,
  * as would a game's one bad draw. Only work the kernel refused loses the queue (kbase_failed). */
+static bool
+panvk_kbase_strict_faults(void)
+{
+   const char *value = getenv("KODIELEC_VULKAN_STRICT_FAULTS");
+   return value && value[0] == '1' && value[1] == '\0';
+}
+
+static void
+panvk_kbase_chunk_done(void *data, bool ok)
+{
+   struct panvk_gpu_queue *queue = data;
+   if (!ok && panvk_kbase_strict_faults()) {
+      p_atomic_set(&queue->kbase_failed, 1);
+      mesa_loge("panvk: intermediate JM chunk failed");
+   }
+}
+
 static void
 panvk_kbase_submit_done(void *data, bool ok)
 {
@@ -115,6 +132,8 @@ panvk_kbase_submit_done(void *data, bool ok)
    struct panvk_device *dev = to_panvk_device(d->queue->vk.base.device);
 
    if (!ok) {
+      if (panvk_kbase_strict_faults())
+         p_atomic_set(&d->queue->kbase_failed, 1);
       mesa_loge("panvk: the kbase submission did not complete");
       panvk_kbase_report_faults(dev, d->cmdbufs, d->nr_cmdbufs);
    }
@@ -204,12 +223,26 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
 
          /* More than one submission takes: send what there is, the rest runs after it. */
          if (nr_atoms + 2 > PAN_KMOD_KBASE_MAX_ATOMS) {
-            if (!pan_kmod_kbase_submit_async(dev->kmod.dev, atoms, nr_atoms, NULL, NULL,
-                                             NULL)) {
+            const uint64_t chunk_seq =
+               pan_kmod_kbase_submit_async(
+                  dev->kmod.dev, atoms, nr_atoms, NULL,
+                  panvk_kbase_chunk_done, queue);
+
+            if (!chunk_seq) {
                mesa_loge("panvk: the kbase submission was refused");
                p_atomic_set(&queue->kbase_failed, 1);
+               goto submit_final;
             }
+
             nr_atoms = 0;
+
+            if (panvk_kbase_strict_faults()) {
+               pan_kmod_kbase_wait_seq(
+                  dev->kmod.dev, chunk_seq);
+
+               if (p_atomic_read(&queue->kbase_failed))
+                  goto submit_final;
+            }
          }
 
          /* The vertex/tiler atom waits for the one before it and for the last fragment atom
@@ -276,13 +309,21 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
          queue->kbase_frag_wait = true;
    }
 
+submit_final:
+   if (panvk_kbase_strict_faults() && !nr_atoms)
+      pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
+
    /* Before submitting: the completion may run before submit_async even returns. */
    if (nr_signals)
       pan_kmod_kbase_sync_submitted(signals, nr_signals);
 
    int fence = -1;
-   const uint64_t seq = pan_kmod_kbase_submit_async(
-      dev->kmod.dev, atoms, nr_atoms, nr_signals ? &fence : NULL, panvk_kbase_submit_done, d);
+   const uint64_t seq =
+      p_atomic_read(&queue->kbase_failed) ? 0 :
+      pan_kmod_kbase_submit_async(
+         dev->kmod.dev, atoms, nr_atoms,
+         nr_signals ? &fence : NULL,
+         panvk_kbase_submit_done, d);
    if (!seq) {
       /* Chunks sent ahead may still use these command buffers: let them finish, then signal
        * anyway so nothing waits forever on work that was never sent. The queue is lost. */
@@ -589,11 +630,21 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    /* kbase has no GPU-side wait. A wait on an object whose signal is already submitted needs
     * nothing: every kbase submission runs after the ones before it. Anything else (signaled by
     * the host, or not submitted yet) is waited for here, on the CPU. */
-   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && submit->wait_count)
-      dev->vk.sync->wait(dev->vk.sync, semaphores + 1, submit->wait_count, INT64_MAX,
-                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                         NULL);
+   if (pan_kmod_dev_is_kbase(dev->kmod.dev) &&
+       submit->wait_count) {
+      int ret = dev->vk.sync->wait(
+         dev->vk.sync, semaphores + 1,
+         submit->wait_count, INT64_MAX,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+         NULL);
+
+      if (ret) {
+         mesa_loge("panvk: kbase semaphore wait failed: %d", ret);
+         p_atomic_set(&queue->kbase_failed, 1);
+         return panvk_per_arch(gpu_queue_check_status)(vk_queue);
+      }
+   }
 
    if (pan_kmod_dev_is_kbase(dev->kmod.dev) && !PANVK_DEBUG(TRACE) && !PANVK_DEBUG(DUMP) &&
        !getenv("PANVK_GS_DUMP")) {

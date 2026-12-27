@@ -153,6 +153,17 @@ union kbase_ioctl_mem_import {
    _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 22, 32)
 #define KBASE_IOCTL_MEM_IMPORT_40                                                                 \
    _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 22, 40)
+struct kbase_ioctl_sticky_resource {
+   uint64_t count;
+   uint64_t address;
+};
+
+#define KBASE_IOCTL_STICKY_RESOURCE_MAP \
+   _IOW(KBASE_IOCTL_TYPE, 29, struct kbase_ioctl_sticky_resource)
+
+#define KBASE_IOCTL_STICKY_RESOURCE_UNMAP \
+   _IOW(KBASE_IOCTL_TYPE, 30, struct kbase_ioctl_sticky_resource)
+
 #define BASE_MEM_IMPORT_TYPE_UMM 2
 #define BASE_MEM_SAME_VA         (1ull << 13)
 /* What a SAME_VA import reports back instead of SAME_VA: gpu_va is a cookie to mmap. Measured,
@@ -309,6 +320,8 @@ static void kbase_csf_dev_finish(struct kbase_kmod_dev *kdev);
 struct kbase_kmod_bo {
    struct pan_kmod_bo base;
    uint64_t gpu_va;
+   bool sticky_mapped;
+   uint64_t imported_mapping_size;
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
@@ -666,6 +679,13 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
  * pan_kmod still wants a u32 handle to key its BO table on, so one is synthesised per device.
  */
 
+static bool
+kbase_legacy_sticky_enabled(struct pan_kmod_dev *dev);
+
+static int
+kbase_sticky_resource(struct pan_kmod_dev *dev,
+                      uint64_t gpu_va, bool map);
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
                     uint32_t flags)
@@ -696,6 +716,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
          bo->exec = false;
          bo->anchor = anchor;
          bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+         bo->sticky_mapped =
+            kbase_legacy_sticky_enabled(dev);
+         bo->imported_mapping_size = imported_pages * 4096;
          bo->placeable = true;
          bo->dmabuf_fd = fd;
          /* The size asked for, not the import's: a heap may round the dma-buf up. */
@@ -705,6 +728,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       }
       if (fd >= 0)
          close(fd);
+      if (kbase_legacy_sticky_enabled(dev)) {
+         pan_kmod_dev_free(dev, bo);
+         return NULL;
+      }
       /* An ordinary BO then: it works for everything but a placed mapping. */
    }
    flags &= ~PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
@@ -741,10 +768,27 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       return NULL;
    }
 
-   bo->exec = exec;
+   /* Executable allocations on legacy kbase may return a SAME_VA
+    * cookie instead of an executable-zone GPU address.
+    * Resolve that cookie before exposing the GPU VA.
+    */
+   const bool needs_mmap =
+      (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) != 0;
+
+   bo->sticky_mapped = false;
+   bo->imported_mapping_size = 0;
+   bo->exec = exec && !needs_mmap;
    bo->anchor = NULL;
 
    if (exec) {
+      mesa_logw("kbase: EXEC_ALLOC flags=0x%" PRIx64
+                " returned=0x%" PRIx64 " needs_mmap=%d",
+                (uint64_t)req.out.flags,
+                (uint64_t)req.out.gpu_va,
+                needs_mmap);
+   }
+
+   if (bo->exec) {
       /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
        * this zone allows only a single mmap, so taking an anchor here would spend it. */
       bo->gpu_va = req.out.gpu_va;
@@ -762,6 +806,12 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       }
       bo->anchor = anchor;
       bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+
+      if (exec)
+         mesa_logw("kbase: EXEC_SAME_VA cookie=0x%" PRIx64
+                   " mapped_gpu_va=0x%" PRIx64,
+                   (uint64_t)req.out.gpu_va,
+                   bo->gpu_va);
    }
 
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
@@ -774,13 +824,21 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
 
+   if (kbase_bo->sticky_mapped) {
+      kbase_sticky_resource(
+         bo->dev, kbase_bo->gpu_va, false);
+      kbase_bo->sticky_mapped = false;
+   }
+
    if (kbase_bo->exec) {
       struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
       if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
          mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", kbase_bo->gpu_va, errno);
    } else if (kbase_bo->anchor) {
       /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
-      if (munmap(kbase_bo->anchor, bo->size))
+      if (munmap(kbase_bo->anchor,
+                 kbase_bo->imported_mapping_size ?
+                 kbase_bo->imported_mapping_size : bo->size))
          mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
 
    }
@@ -831,6 +889,46 @@ kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns, bool for_read_onl
 
 /* Imports a dma-buf of at least size bytes and takes the anchor mapping, whose address is the
  * GPU VA. Returns NULL on failure. */
+
+static bool
+kbase_legacy_sticky_enabled(struct pan_kmod_dev *dev)
+{
+   const struct kbase_kmod_dev *kd =
+      container_of(dev, struct kbase_kmod_dev, base);
+
+   return !kd->csf &&
+      debug_get_bool_option("KBASE_LEGACY_STICKY", false);
+}
+
+static int
+kbase_sticky_resource(struct pan_kmod_dev *dev,
+                      uint64_t gpu_va, bool map)
+{
+   uint64_t address = gpu_va;
+
+   struct kbase_ioctl_sticky_resource req = {
+      .count = 1,
+      .address = (uint64_t)(uintptr_t)&address,
+   };
+
+   int ret = pan_kmod_ioctl(
+      dev->fd,
+      map ? KBASE_IOCTL_STICKY_RESOURCE_MAP :
+            KBASE_IOCTL_STICKY_RESOURCE_UNMAP,
+      &req);
+
+   if (ret) {
+      mesa_loge("kbase: STICKY_%s failed for 0x%" PRIx64
+                " (err=%d)",
+                map ? "MAP" : "UNMAP", gpu_va, errno);
+   } else {
+      mesa_logw("kbase: STICKY_%s PASS gpu_va=0x%" PRIx64,
+                map ? "MAP" : "UNMAP", gpu_va);
+   }
+
+   return ret;
+}
+
 static void *
 kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
                     uint64_t *pages_out)
@@ -911,6 +1009,14 @@ kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
                 (uint64_t)req.out.gpu_va, errno);
       return NULL;
    }
+   if (kbase_legacy_sticky_enabled(dev)) {
+      if (kbase_sticky_resource(
+             dev, (uint64_t)(uintptr_t)anchor, true)) {
+         munmap(anchor, pages * 4096);
+         return NULL;
+      }
+   }
+
    *pages_out = pages;
    return anchor;
 }
@@ -1123,6 +1229,8 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    bo->exec = false;
    bo->anchor = anchor;
    bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   bo->sticky_mapped = kbase_legacy_sticky_enabled(dev);
+   bo->imported_mapping_size = pages * 4096;
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
 
@@ -1746,6 +1854,7 @@ enum kbase_atom_layout {
    KBASE_ATOM_SEQ_NR_FIRST = 0,
    KBASE_ATOM_V2_FRAME_NR,
    KBASE_ATOM_SEQ_NR_72,
+   KBASE_ATOM_LEGACY_V2_48,
 };
 #define KBASE_ATOM_STRIDE     64
 #define KBASE_ATOM_STRIDE_MAX 72
@@ -1753,6 +1862,8 @@ enum kbase_atom_layout {
 static unsigned
 kbase_atom_stride(enum kbase_atom_layout layout)
 {
+   if (layout == KBASE_ATOM_LEGACY_V2_48)
+      return 48;
    return layout == KBASE_ATOM_SEQ_NR_72 ? 72 : KBASE_ATOM_STRIDE;
 }
 
@@ -1765,7 +1876,16 @@ kbase_pack_atoms(enum kbase_atom_layout layout, const struct kbase_jd_atom *in, 
    for (unsigned i = 0; i < n; i++) {
       /* seq_nr stays 0: the kernel only uses it for its own tracing. */
       uint8_t *dst = out + (size_t)i * stride;
-      memcpy(layout == KBASE_ATOM_V2_FRAME_NR ? dst : dst + 8, &in[i], sizeof(in[i]));
+      if (layout == KBASE_ATOM_LEGACY_V2_48) {
+         memcpy(dst, &in[i], sizeof(in[i]));
+         /* UK 11.7: compat_core_req and padding. */
+         dst[34] = 0;
+         dst[35] = 0;
+         dst[43] = 0;
+      } else {
+         memcpy(layout == KBASE_ATOM_V2_FRAME_NR ?
+                dst : dst + 8, &in[i], sizeof(in[i]));
+      }
    }
 }
 
@@ -1841,6 +1961,39 @@ kbase_probe_atom_layout(int fd)
       kbase_pack_atoms(KBASE_ATOM_SEQ_NR_72, &a, 1, packed);
       req.stride = kbase_atom_stride(KBASE_ATOM_SEQ_NR_72);
       if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+         const int err72 = errno;
+
+         /* Legacy ARM kbase, including Amlogic r12p0. */
+         kbase_pack_atoms(KBASE_ATOM_LEGACY_V2_48,
+                          &a, 1, packed);
+         req.stride = 48;
+
+         if (!pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+            for (unsigned tries = 0; tries < 20; tries++) {
+               struct pollfd pfd = {
+                  .fd = fd, .events = POLLIN
+               };
+               if (poll(&pfd, 1, 50) <= 0)
+                  continue;
+
+               struct kbase_jd_event ev[4];
+               const ssize_t n = read(fd, ev, sizeof(ev));
+
+               for (ssize_t i = 0;
+                    n > 0 && i < n / (ssize_t)sizeof(ev[0]);
+                    i++) {
+                  if (ev[i].event_code == KBASE_JD_EVENT_DONE &&
+                      ev[i].atom_number == 1 &&
+                      ev[i].udata[0] == KBASE_ATOM_PROBE_TAG &&
+                      ev[i].udata[1] == 0) {
+                     mesa_logw("kbase: legacy v2 48-byte atom verified");
+                     return KBASE_ATOM_LEGACY_V2_48;
+                  }
+               }
+            }
+         }
+
+         errno = err72;
          mesa_logw("kbase: atom layout probe refused (err=%d, 72 bytes err=%d), assuming seq_nr "
                    "first", err, errno);
          return KBASE_ATOM_SEQ_NR_FIRST;

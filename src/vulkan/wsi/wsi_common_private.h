@@ -49,6 +49,7 @@ enum wsi_image_type {
    WSI_IMAGE_TYPE_DRM,
    WSI_IMAGE_TYPE_DXGI,
    WSI_IMAGE_TYPE_METAL,
+   WSI_IMAGE_TYPE_FBDEV,
 };
 
 struct wsi_base_image_params {
@@ -564,6 +565,16 @@ VkResult wsi_metal_init_wsi(struct wsi_device *wsi_device,
 void wsi_metal_finish_wsi(struct wsi_device *wsi_device,
                           const VkAllocationCallbacks *alloc);
 
+
+VkResult
+wsi_fbdev_init_wsi(
+   struct wsi_device *wsi,
+   const VkAllocationCallbacks *alloc);
+
+void
+wsi_fbdev_finish_wsi(
+   struct wsi_device *wsi,
+   const VkAllocationCallbacks *alloc);
 
 VkResult
 wsi_display_init_wsi(struct wsi_device *wsi_device,
